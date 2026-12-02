@@ -350,7 +350,7 @@ class Emojify:
             for g in guesses[-max_display:]:
                 w=g['word'].upper()
                 scored=' '.join(g['scored'])
-                uname=g.get('username','?')[:10]
+                uname=re.sub(r"[<>&]","",str(g.get('username','?')))[:10]
                 line=f"{w:6} {scored} by {uname}"
                 body+=f"<code>│ {line[:28].ljust(28)} │</code>\n"
         footer="<code>└────────────────────────────┘</code>\n"
@@ -719,6 +719,16 @@ def get_mute_reason_and_until(update, context):
         return " ".join(context.args) if context.args else "Muted", None
     return " ".join(context.args[1:]) if len(context.args)>1 else "Muted", None
 
+async def _send_html_or_plain(html_coro, plain_coro):
+    """Stored (user/admin-authored) content may contain arbitrary '<'/'&'. Try Telegram HTML;
+    if Telegram rejects the entities, resend as plain text so the message still delivers."""
+    try:
+        return await html_coro()
+    except BadRequest:
+        return await plain_coro()
+
+def _strip_tags(s): return re.sub(r"<[^>]+>", "", s or "")
+
 async def send_temp_notice(ctx, chat_id, text, ttl=ILLEGAL_NOTICE_TTL):
     try:
         m=await ctx.bot.send_message(chat_id,text,parse_mode=ParseMode.HTML)
@@ -968,7 +978,7 @@ async def cmd_warn(update,context):
     await log_to_support(context,f"WARN {uid} {count}/{limit} {reason}",cid,update.effective_user.id,uid,reason)
     if count>=limit:
         try:
-            if mode=="ban": await context.bot.ban_chat_member(cid,uid); await context.bot.send_message(cid,f"🚫 {mention_html(uid,name)} reached {limit} warns → <b>banned</b>",parse_mode=ParseMode.HTML)
+            if mode in ("ban","tban"): await context.bot.ban_chat_member(cid,uid); await context.bot.send_message(cid,f"🚫 {mention_html(uid,name)} reached {limit} warns → <b>banned</b>",parse_mode=ParseMode.HTML)
             elif mode=="kick": await context.bot.ban_chat_member(cid,uid); await context.bot.unban_chat_member(cid,uid)
             elif mode in ("mute","tmute"): await context.bot.restrict_chat_member(cid,uid,permissions=ChatPermissions(can_send_messages=False))
             await db.reset_warns(cid,uid)
@@ -1072,10 +1082,13 @@ async def cmd_rules(update,context):
     if not c: await update.effective_message.reply_text("No rules. Use /setrules"); return
     if await db.get_privaterules(cid):
         try:
-            await context.bot.send_message(update.effective_user.id,f"📜 <b>Rules for {esc(update.effective_chat.title or str(cid))}</b>:\n\n{c}",parse_mode=ParseMode.HTML)
+            await _send_html_or_plain(
+                lambda: context.bot.send_message(update.effective_user.id,f"📜 <b>Rules for {esc(update.effective_chat.title or str(cid))}</b>:\n\n{c}",parse_mode=ParseMode.HTML),
+                lambda: context.bot.send_message(update.effective_user.id,c))
             await update.effective_message.reply_text("Rules sent in private"); return
         except Exception: pass
-    await update.effective_message.reply_html((c))
+    await _send_html_or_plain(lambda: update.effective_message.reply_html((c)),
+                              lambda: update.effective_message.reply_text(_strip_tags(c)))
 
 @perm_required("can_change_info")
 async def cmd_setrules(update,context):
@@ -1120,7 +1133,8 @@ async def cmd_getnote(update,context):
         await update.effective_message.reply_html("🗒 <b>Notes:</b>\n"+"\n".join(f"• <code>#{esc(n)}</code>" for n in notes)); return
     name=context.args[0].lstrip("#"); c=await db.get_note(cid,name)
     if not c: await update.effective_message.reply_text("Not found"); return
-    await update.effective_message.reply_html((c))
+    await _send_html_or_plain(lambda: update.effective_message.reply_html((c)),
+                              lambda: update.effective_message.reply_text(_strip_tags(c)))
 
 @perm_required("can_change_info")
 async def cmd_delnote(update,context):
@@ -1135,7 +1149,8 @@ async def hashtag_note_handler(update,context):
     m=re.match(r"^#(\w+)\b",update.effective_message.text.strip())
     if not m: return
     c=await db.get_note(update.effective_chat.id,m.group(1))
-    if c: await update.effective_message.reply_html((c))
+    if c: await _send_html_or_plain(lambda: update.effective_message.reply_html((c)),
+                                    lambda: update.effective_message.reply_text(_strip_tags(c)))
 
 @perm_required("can_restrict_members")
 async def cmd_trust(update,context):
@@ -1270,19 +1285,28 @@ async def cmd_locks_panel(update,context):
 async def cb_toggle_locks(update,context):
     q=update.callback_query
     if not q or not q.data: return
-    await q.answer()
     if q.data=="close_locks":
+        try: await q.answer()
+        except Exception: pass
         try: await q.message.delete()
         except Exception: pass
         return
-    if not await is_admin(update,context): await q.answer("Admins only",show_alert=True); return
+    if not await is_admin(update,context):
+        try: await q.answer("Admins only",show_alert=True)
+        except Exception: pass
+        return
     cid=await effective_chat_id(update,context)
-    if not cid: return
+    if not cid:
+        try: await q.answer()
+        except Exception: pass
+        return
     if q.data.startswith("toggle_lock_"):
-        ltype=q.data.replace("toggle_lock_",""); cur=await db.is_locked(cid,ltype); await db.set_lock(cid,ltype,not cur); return
+        ltype=q.data.replace("toggle_lock_",""); cur=await db.is_locked(cid,ltype); await db.set_lock(cid,ltype,not cur)
     if q.data.startswith("toggle_"):
         key=q.data.replace("toggle_",""); cur=await db.get_settings(cid)
         if key in cur: await db.set_setting(cid,key,not bool(cur[key]))
+    try: await q.answer()
+    except Exception: pass
 
 async def cmd_locktypes(update,context): await update.effective_message.reply_text("Lock types: "+", ".join(LOCK_TYPES))
 
@@ -1398,7 +1422,7 @@ async def cmd_modlogs(update,context):
         if context.args and context.args[0].lstrip("-").isdigit():
             target_cid=int(context.args[0])
             rows=await db.get_mod_logs(target_cid, 30)
-            if not rows: await update.effective_message.reply_text(f"No logs for <code>{target_cid}</code>"); return
+            if not rows: await update.effective_message.reply_html(f"No logs for <code>{target_cid}</code>"); return
             lines=[f"📋 <b>Logs for <code>{target_cid}</code> (Bot Owner view):</b>"]
         elif context.args and context.args[0].lower()=="all":
             rows=await db.get_all_mod_logs(50)
@@ -1438,17 +1462,18 @@ async def cmd_banlogs(update,context):
     cid=await effective_chat_id(update,context)
     uid=update.effective_user.id if update.effective_user else 0
     is_bot_owner=await is_owner(uid)
+    banlog_scope = cid
     if is_bot_owner and context.args and context.args[0].lstrip("-").isdigit():
-        target_cid=int(context.args[0]); rows=await db.get_ban_logs(target_cid, 30)
+        target_cid=int(context.args[0]); rows=await db.get_ban_logs(target_cid, 30); banlog_scope = target_cid
     elif is_bot_owner and context.args and context.args[0].lower()=="all":
-        rows=await db.get_ban_logs(None, 50)
+        rows=await db.get_ban_logs(None, 50); banlog_scope = None
     else:
         if not cid: await update.effective_message.reply_text("Run in group or /connect"); return
         if not await is_group_owner(update,context) and not await is_admin(update,context):
             await update.effective_message.reply_text("🚫 Only Group Owner/admins can view ban logs."); return
         rows=await db.get_ban_logs(cid, 30)
     if not rows: await update.effective_message.reply_text("No ban/mute/kick/warn logs yet — reasons will appear here."); return
-    title = "🌐 All Ban Logs (Bot Owner)" if (is_bot_owner and not cid) else f"🔨 Ban Logs for <code>{cid or 'all'}</code>"
+    title = "🌐 All Ban Logs (Bot Owner)" if (is_bot_owner and banlog_scope is None) else f"🔨 Ban Logs for <code>{banlog_scope or 'all'}</code>"
     lines=[f"{title} — <i>reasons noted</i>"]
     for r in rows:
         rcid, actor, act, target, detail, ts = r
@@ -1514,14 +1539,22 @@ async def handle_filters(update,context):
     rows=await db.get_filters_rows(cid)
     for trig, reply_text, mtype, fid in rows or []:
         if trig and trig.lower() in text:
-            try:
-                if mtype=="photo": await context.bot.send_photo(cid, fid, caption=reply_text or None, parse_mode=ParseMode.HTML)
-                elif mtype=="video": await context.bot.send_video(cid, fid, caption=reply_text or None, parse_mode=ParseMode.HTML)
-                elif mtype=="document": await context.bot.send_document(cid, fid, caption=reply_text or None, parse_mode=ParseMode.HTML)
+            async def _send_filter(plain=False):
+                pm=None if plain else ParseMode.HTML
+                if mtype=="photo": await context.bot.send_photo(cid, fid, caption=reply_text or None, parse_mode=pm)
+                elif mtype=="video": await context.bot.send_video(cid, fid, caption=reply_text or None, parse_mode=pm)
+                elif mtype=="document": await context.bot.send_document(cid, fid, caption=reply_text or None, parse_mode=pm)
                 elif mtype=="sticker": await context.bot.send_sticker(cid, fid)
-                elif mtype=="animation": await context.bot.send_animation(cid, fid, caption=reply_text or None, parse_mode=ParseMode.HTML)
+                elif mtype=="animation": await context.bot.send_animation(cid, fid, caption=reply_text or None, parse_mode=pm)
                 else:
-                    if reply_text: await msg.reply_html(reply_text)
+                    if reply_text:
+                        if plain: await msg.reply_text(_strip_tags(reply_text))
+                        else: await msg.reply_html(reply_text)
+            try:
+                await _send_filter(False)
+            except BadRequest:
+                try: await _send_filter(True)
+                except Exception as e: log.debug("filter send err %s",e)
             except Exception as e: log.debug("filter send err %s",e)
             break
 
@@ -1638,6 +1671,7 @@ async def handle_photo(update,context):
     elif msg.document and msg.document.mime_type and msg.document.mime_type.startswith("image/"):
         try: tg_file=await context.bot.get_file(msg.document.file_id)
         except Exception: return
+        if tg_file.file_size and tg_file.file_size>20*1024*1024: return
         try: bio=io.BytesIO(); await tg_file.download_to_memory(bio); data=bio.getvalue()
         except Exception: return
     else: return
@@ -1725,9 +1759,12 @@ async def greet_new_members(update,context):
                 cnt=await context.bot.get_chat_member_count(chat.id)
                 fill=fill_welcome(wtext,member,chat,cnt)
                 if wmtype=="photo" and wfid:
-                    sent=await context.bot.send_photo(chat.id, wfid, caption=(fill), parse_mode=ParseMode.HTML)
+                    sent=await _send_html_or_plain(
+                        lambda: context.bot.send_photo(chat.id, wfid, caption=(fill), parse_mode=ParseMode.HTML),
+                        lambda: context.bot.send_photo(chat.id, wfid, caption=_strip_tags(fill)))
                 else:
-                    sent=await msg.reply_html((fill))
+                    sent=await _send_html_or_plain(lambda: msg.reply_html((fill)),
+                                                    lambda: msg.reply_text(_strip_tags(fill)))
                 if s["cleanwelcome"] and sent:
                     old=await db._exec("SELECT welcome_clean_msg_id FROM chat_settings WHERE chat_id=?",(chat.id,),fetch="one")
                     if old and old[0]:
@@ -1737,12 +1774,14 @@ async def greet_new_members(update,context):
                 await log_to_support(context,f"JOIN {member.id} {member.full_name}",chat.id,member.id)
             except Exception as e: log.debug("welcome err %s",e)
         if not s["captcha_enabled"]: continue
+        muted=True
         try:
             await context.bot.restrict_chat_member(chat.id,member.id,permissions=ChatPermissions(can_send_messages=False,can_send_polls=False,can_send_other_messages=False,can_add_web_page_previews=False,can_send_audios=False,can_send_documents=False,can_send_photos=False,can_send_videos=False,can_send_voice_notes=False,can_send_video_notes=False))
-        except Exception: continue
+        except Exception as e: muted=False; log.debug("captcha restrict failed (gate still active): %s",e)
         kb=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Verify You Are Human",callback_data=f"captcha_{member.id}")]])
         try: sent2=await msg.reply_html(f"👋 Welcome {mention_html(member.id,member.full_name)}! Tap <b>Verify You Are Human</b> — your messages stay hidden until you do.",reply_markup=kb)
-        except Exception: continue
+        except Exception as e: sent2=None; log.debug("captcha prompt failed: %s",e)
+        if not muted and sent2 is None: continue
         async def captcha_job(ctx):
             data=ctx.job.data if ctx.job else {}
             c_id=data.get("chat_id",chat.id); u_id=data.get("user_id",member.id)
@@ -1756,7 +1795,7 @@ async def greet_new_members(update,context):
                     except Exception: pass
             except Exception: pass
         if context.job_queue:
-            job=context.job_queue.run_once(captcha_job,CAPTCHA_TIMEOUT,data={"chat_id":chat.id,"user_id":member.id,"msg_id":sent2.message_id},name=f"captcha_{chat.id}_{member.id}")
+            job=context.job_queue.run_once(captcha_job,CAPTCHA_TIMEOUT,data={"chat_id":chat.id,"user_id":member.id,"msg_id":(sent2.message_id if sent2 else None)},name=f"captcha_{chat.id}_{member.id}")
             pending_captcha[(chat.id,member.id)]=job
         else:
             async def _fallback():
@@ -1847,9 +1886,12 @@ async def greet_left_members(update,context):
         try:
             fill=fill_welcome(gtext,member,chat)
             if gmtype=="photo" and gfid:
-                await context.bot.send_photo(chat.id, gfid, caption=(fill), parse_mode=ParseMode.HTML)
+                await _send_html_or_plain(
+                    lambda: context.bot.send_photo(chat.id, gfid, caption=(fill), parse_mode=ParseMode.HTML),
+                    lambda: context.bot.send_photo(chat.id, gfid, caption=_strip_tags(fill)))
             else:
-                await msg.reply_html((fill))
+                await _send_html_or_plain(lambda: msg.reply_html((fill)),
+                                          lambda: msg.reply_text(_strip_tags(fill)))
         except Exception as e: log.debug("goodbye err %s",e)
 
 # ── Disable/Enable guard ──
@@ -1924,7 +1966,8 @@ async def cmd_delshadowreply(update,context):
     if not cid: return
     if not context.args: await update.effective_message.reply_text("Usage: /delshadowreply <trigger>"); return
     trig=context.args[0].lower(); cnt=await db._exec("DELETE FROM shadow_replies WHERE chat_id=? AND lower(trigger)=?",(cid,trig))
-    await update.effective_message.reply_text(f"Removed shadow-reply <code>{esc(trig)}</code>" if cnt else f"Not found: {esc(trig)}")
+    if cnt: await update.effective_message.reply_html(f"Removed shadow-reply <code>{esc(trig)}</code>")
+    else: await update.effective_message.reply_text(f"Not found: {trig}")
 
 @admin_required
 async def cmd_shadowreplies(update,context):
@@ -1949,13 +1992,19 @@ async def handle_shadow_replies(update,context):
             except Exception:
                 try: await context.bot.delete_message(cid,msg.message_id)
                 except Exception: return
-            try:
-                if mtype=="photo": await context.bot.send_photo(cid, fid, caption=reply_text or None, parse_mode=ParseMode.HTML)
-                elif mtype=="video": await context.bot.send_video(cid, fid, caption=reply_text or None, parse_mode=ParseMode.HTML)
-                elif mtype=="document": await context.bot.send_document(cid, fid, caption=reply_text or None, parse_mode=ParseMode.HTML)
+            async def _send_shadow(plain=False):
+                pm=None if plain else ParseMode.HTML
+                if mtype=="photo": await context.bot.send_photo(cid, fid, caption=reply_text or None, parse_mode=pm)
+                elif mtype=="video": await context.bot.send_video(cid, fid, caption=reply_text or None, parse_mode=pm)
+                elif mtype=="document": await context.bot.send_document(cid, fid, caption=reply_text or None, parse_mode=pm)
                 elif mtype=="sticker": await context.bot.send_sticker(cid, fid)
-                elif mtype=="animation": await context.bot.send_animation(cid, fid, caption=reply_text or None, parse_mode=ParseMode.HTML)
-                elif reply_text: await context.bot.send_message(cid, reply_text, parse_mode=ParseMode.HTML)
+                elif mtype=="animation": await context.bot.send_animation(cid, fid, caption=reply_text or None, parse_mode=pm)
+                elif reply_text: await context.bot.send_message(cid, _strip_tags(reply_text) if plain else reply_text, parse_mode=pm)
+            try:
+                await _send_shadow(False)
+            except BadRequest:
+                try: await _send_shadow(True)
+                except Exception as e: log.debug("shadow reply send err %s",e)
             except Exception as e: log.debug("shadow reply send err %s",e)
             raise ApplicationHandlerStop
 
@@ -2110,7 +2159,7 @@ async def handle_wordle_guess(update,context):
     try: guesses=json.loads(guesses_json or "[]")
     except Exception: guesses=[]
     if any(g.get("word","").lower()==text for g in guesses):
-        await msg.reply_text(f"🔁 <code>{esc(text.upper())}</code> was already guessed."); return
+        await msg.reply_html(f"🔁 <code>{esc(text.upper())}</code> was already guessed."); return
     if not is_valid_word(text,length):
         await msg.reply_html(f"❌ <code>{esc(text.upper())}</code> is not in the dictionary.")
         return
@@ -2200,10 +2249,10 @@ async def cmd_disconnect(update,context):
         if context.args and context.args[0].lower()=="all":
             await db.remove_all_connections(uid); await db.set_config(f"active_conn_{uid}",""); await update.effective_message.reply_text("🔌 All connections removed."); return
         if context.args and context.args[0].lstrip("-").isdigit():
-            target=int(context.args[0]); await db.remove_connection(uid,target); await update.effective_message.reply_text(f"🔌 Disconnected <code>{target}</code>"); return
+            target=int(context.args[0]); await db.remove_connection(uid,target); await update.effective_message.reply_html(f"🔌 Disconnected <code>{target}</code>"); return
         active=await db.get_config(f"active_conn_{uid}")
         if active and active.lstrip("-").isdigit():
-            await db.remove_connection(uid,int(active)); await db.set_config(f"active_conn_{uid}",""); await update.effective_message.reply_text(f"🔌 Disconnected <code>{active}</code>"); return
+            await db.remove_connection(uid,int(active)); await db.set_config(f"active_conn_{uid}",""); await update.effective_message.reply_html(f"🔌 Disconnected <code>{active}</code>"); return
         await update.effective_message.reply_text("Usage: /disconnect <chat_id|all>"); return
     await db.remove_connection(uid,chat.id)
     active=await db.get_config(f"active_conn_{uid}")
