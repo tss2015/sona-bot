@@ -668,28 +668,51 @@ async def resolve_target(update, context) -> Optional[Tuple[int,str]]:
     msg=update.effective_message
     if msg and msg.reply_to_message and msg.reply_to_message.from_user:
         u=msg.reply_to_message.from_user; return u.id, u.full_name
+    entities = list(getattr(msg,"entities",None) or []) + list(getattr(msg,"caption_entities",None) or [])
     # Users picked from Telegram's mention keyboard arrive as text_mention entities (often no @username) — resolve them
-    for e in (getattr(msg,"entities",None) or getattr(msg,"caption_entities",None) or []):
+    for e in entities:
         if getattr(e,"type",None)=="text_mention" and getattr(e,"user",None):
             u=e.user; return u.id, u.full_name or u.first_name
-    if context.args:
-        arg=context.args[0].lstrip("@")
-        if arg.lstrip("-").isdigit(): return int(arg), f"user {arg}"
-        cid=await effective_chat_id(update,context)
-        if cid:
-            actives=await db.get_active_users(cid,500)
-            for uid,uname,fname in actives:
-                if uname and uname.lower()==arg.lower(): return uid, fname
+    # Legacy numeric mention markup (<@12345> / <@!12345>) — accept the raw ID
+    text = getattr(msg, "text", None) or (getattr(msg, "caption", None) or "")
+    legacy = re.search(r"<@!?(-?\d{4,})>", text)
+    if legacy: return int(legacy.group(1)), f"user {legacy.group(1)}"
+    # Build candidate tokens: the `mention` entity (typed @username) first, then the raw argument
+    candidates = []
+    for e in entities:
+        if getattr(e,"type",None)=="mention":
             try:
-                ch=await context.bot.get_chat(f"@{arg}")
-                if ch:
-                    try:
-                        m=await context.bot.get_chat_member(cid, ch.id)
-                        if m: return m.user.id, m.user.full_name
-                    except Exception:
-                        return ch.id, getattr(ch,"full_name",None) or arg
+                tok = text[e.offset:e.offset+e.length].lstrip("@").strip()
+                if re.fullmatch(r"[A-Za-z0-9_]{3,32}", tok): candidates.append(tok)
             except Exception: pass
-        return None
+    if context.args:
+        a = re.sub(r"^<@!?(-?\d+)>$", r"\1", context.args[0].lstrip("@").strip())  # pasted <@123> as the argument
+        if a and a not in candidates: candidates.append(a)
+    if not candidates: return None
+    cid = await effective_chat_id(update, context)
+    for arg in candidates:
+        if arg.lstrip("-").isdigit(): return int(arg), f"user {arg}"
+        arg_l = arg.lower()
+        if cid:
+            actives = await db.get_active_users(cid, 500)
+            for a in actives:
+                uid, uname, fname = (a[0], a[1], a[2])
+                if uname and uname.lower() == arg_l: return uid, fname
+            # typed names (display name) for users without @username — match cached full name exactly
+            for a in actives:
+                uid, uname, fname = (a[0], a[1], a[2])
+                if fname and fname.lower() == arg_l: return uid, fname
+    for arg in candidates:
+        # last-resort: ask the platform (may fail for regular usernames — Telegram API limitation)
+        try:
+            ch = await context.bot.get_chat(f"@{arg}")
+            if ch:
+                try:
+                    m = await context.bot.get_chat_member(cid, ch.id) if cid else None
+                    if m: return m.user.id, m.user.full_name
+                except Exception:
+                    return ch.id, getattr(ch,"full_name",None) or arg
+        except Exception: pass
     return None
 
 def get_reason_from_args(update, context, default="Banned"):
