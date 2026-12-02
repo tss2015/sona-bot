@@ -668,6 +668,10 @@ async def resolve_target(update, context) -> Optional[Tuple[int,str]]:
     msg=update.effective_message
     if msg and msg.reply_to_message and msg.reply_to_message.from_user:
         u=msg.reply_to_message.from_user; return u.id, u.full_name
+    # Users picked from Telegram's mention keyboard arrive as text_mention entities (often no @username) — resolve them
+    for e in (getattr(msg,"entities",None) or getattr(msg,"caption_entities",None) or []):
+        if getattr(e,"type",None)=="text_mention" and getattr(e,"user",None):
+            u=e.user; return u.id, u.full_name or u.first_name
     if context.args:
         arg=context.args[0].lstrip("@")
         if arg.lstrip("-").isdigit(): return int(arg), f"user {arg}"
