@@ -392,6 +392,7 @@ class Database:
         cur.execute("""CREATE TABLE IF NOT EXISTS game_history(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, user_id INTEGER, username TEXT, word TEXT, length INTEGER, won INTEGER, attempts INTEGER, timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
         # Chatfight: message activity ranking
         cur.execute("""CREATE TABLE IF NOT EXISTS chatfight_scores(chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT, fullname TEXT, msg_count INTEGER DEFAULT 0, last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(chat_id, user_id))""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS arena_activity(chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT, fullname TEXT, day TEXT NOT NULL, msg_count INTEGER DEFAULT 0, PRIMARY KEY(chat_id, user_id, day))""")
         for col, typ in [("guesses_json","TEXT DEFAULT '[]'"),("board_msg_id","INTEGER")]:
             try: cur.execute(f"ALTER TABLE games ADD COLUMN {col} {typ}")
             except: pass
@@ -512,6 +513,13 @@ class Database:
     # ── Chatfight (message activity ranking) ──
     async def bump_chatfight(self, chat_id, user_id, username, fullname):
         await self._exec("INSERT INTO chatfight_scores(chat_id,user_id,username,fullname,msg_count,last_seen) VALUES(?,?,?,?,1,CURRENT_TIMESTAMP) ON CONFLICT(chat_id,user_id) DO UPDATE SET username=excluded.username, fullname=excluded.fullname, msg_count=msg_count+1, last_seen=CURRENT_TIMESTAMP",(chat_id,user_id,username,fullname))
+        await self._exec("INSERT INTO arena_activity(chat_id,user_id,username,fullname,day,msg_count) VALUES(?,?,?,?,date('now'),1) ON CONFLICT(chat_id,user_id,day) DO UPDATE SET username=excluded.username, fullname=excluded.fullname, msg_count=msg_count+1",(chat_id,user_id,username,fullname))
+    async def get_arena_top_period(self, chat_id, period="today", limit=15):
+        # period: today | week (last 7 days incl. today) | month (last 30 days incl. today) | all (overall)
+        if period=="all": return await self.get_chatfight_top(chat_id, limit)
+        since = "date('now')" if period=="today" else ("date('now','-6 days')" if period=="week" else "date('now','-29 days')")
+        rows=await self._exec(f"SELECT user_id, username, fullname, SUM(msg_count) AS total FROM arena_activity WHERE chat_id=? AND day>={since} GROUP BY user_id ORDER BY total DESC LIMIT ?",(chat_id,limit),fetch="all")
+        return rows or []
     async def get_chatfight_top(self, chat_id, limit=15):
         rows=await self._exec("SELECT user_id, username, fullname, msg_count FROM chatfight_scores WHERE chat_id=? ORDER BY msg_count DESC LIMIT ?",(chat_id,limit),fetch="all")
         return rows or []
@@ -1678,41 +1686,174 @@ async def handle_security(update,context):
             await send_temp_notice(context,chat_id,"🚨 Flood muted")
             flood_tracker[key]=[]
 
+# ── File protection: OCR + AI image scan (NSFW / drugs / weapons / violence) + document text scan ──
+IMAGE_AI_MODEL=os.getenv("IMAGE_MODERATION_MODEL","Falconsai/nsfw_image_detection")
+IMAGE_AI_THRESHOLD=float(os.getenv("IMAGE_AI_THRESHOLD","0.75"))
+_image_classifier=None
+_image_classifier_lock=asyncio.Lock()
+_image_warmed=False
+
+async def _load_image_classifier():
+    global _image_classifier, _image_warmed
+    if _image_classifier is not None: return _image_classifier
+    if _image_warmed: return None
+    async with _image_classifier_lock:
+        if _image_classifier is not None: return _image_classifier
+        _image_warmed=True
+        try:
+            from transformers import pipeline
+            def _make():
+                return pipeline("image-classification", model=IMAGE_AI_MODEL, top_k=5)
+            _image_classifier=await asyncio.to_thread(_make)
+            log.info("File AI: Loaded image model %s", IMAGE_AI_MODEL)
+            return _image_classifier
+        except Exception as e:
+            log.info("File AI: No image model available (install transformers + torch to enable AI image detection), using OCR + TOS/keyword scan only: %s", e)
+            return None
+
+def _score_image_sync(data: bytes, pipe):
+    """Returns (reason, score, label) for NSFW / drugs / weapons / violence image labels, else (None, 0.0, None)."""
+    if not PIL_AVAILABLE: return None, 0.0, None
+    try:
+        img=Image.open(io.BytesIO(data))
+        if img.mode!="RGB": img=img.convert("RGB")
+        out=pipe(img)
+        if isinstance(out, dict): out=[out]
+        label_map=(("nsfw","Adult/Sexual/NSFW"),("porn","Adult/Sexual/NSFW"),("hentai","Adult/Sexual/NSFW"),("sexy","Adult/Sexual/NSFW"),("sexual","Adult/Sexual/NSFW"),("erotic","Adult/Sexual/NSFW"),("nude","Adult/Sexual/NSFW"),("nudity","Adult/Sexual/NSFW"),
+                   ("drug","Illegal Drugs/Weapons"),("cannabis","Illegal Drugs/Weapons"),("marijuana","Illegal Drugs/Weapons"),("cocaine","Illegal Drugs/Weapons"),("heroin","Illegal Drugs/Weapons"),
+                   ("weapon","Illegal Drugs/Weapons"),("gun","Illegal Drugs/Weapons"),("rifle","Illegal Drugs/Weapons"),("pistol","Illegal Drugs/Weapons"),
+                   ("violence","Violence/Threat"),("gore","Violence/Threat"),("blood","Violence/Threat"))
+        for item in out or []:
+            label=str(item.get("label","")).lower(); score=float(item.get("score",0.0))
+            if score < IMAGE_AI_THRESHOLD: continue
+            if label in ("normal","neutral","safe","drawings","clothed"): continue
+            for key, cat in label_map:
+                if key in label: return cat, score, label
+        return None, 0.0, None
+    except Exception as e:
+        log.debug("image AI scoring failed: %s", e)
+        return None, 0.0, None
+
+async def _download_file(context, file_id, max_bytes=20*1024*1024):
+    try: tg_file=await context.bot.get_file(file_id)
+    except Exception: return None
+    if tg_file.file_size and tg_file.file_size>max_bytes: return None
+    try:
+        bio=io.BytesIO(); await tg_file.download_to_memory(bio); return bio.getvalue()
+    except Exception: return None
+
+def _extract_document_text(data: bytes, mime: str, filename: str) -> str:
+    name=(filename or "").lower(); mime=(mime or "").lower()
+    try:
+        if name.endswith(".pdf") or mime=="application/pdf":
+            try:
+                import fitz
+                doc=fitz.open(stream=data, filetype="pdf")
+                return "\n".join((page.get_text() or "") for page in doc)[:200000]
+            except Exception: pass
+            try:
+                from pypdf import PdfReader
+                reader=PdfReader(io.BytesIO(data))
+                return "\n".join((p.extract_text() or "") for p in reader.pages)[:200000]
+            except Exception: pass
+            try:
+                from PyPDF2 import PdfReader as PdfReader2
+                reader=PdfReader2(io.BytesIO(data))
+                return "\n".join((p.extract_text() or "") for p in reader.pages)[:200000]
+            except Exception: return ""
+        if mime.startswith("text/") or name.endswith((".txt",".md",".csv",".json",".log",".xml",".html")):
+            return data[:200000].decode("utf-8", errors="ignore")
+    except Exception: pass
+    return ""
+
+async def _delete_file_violation(update, context, reason, detail=""):
+    msg=update.effective_message; chat=update.effective_chat
+    try: await msg.delete()
+    except Exception:
+        try: await context.bot.delete_message(chat.id, msg.message_id)
+        except Exception: pass
+    await send_tos_notice(context, chat.id, reason)
+    await log_to_support(context, f"TOS FILE DELETE — {reason}", chat.id, update.effective_user.id if update.effective_user else None, detail=(detail or "")[:200])
+
 async def handle_photo(update,context):
+    """File protection — scans ALL files: photos, image documents, stickers, video/animation
+    thumbnails (OCR + AI image detection) and document files (extracted text), plus captions
+    and file names. Violations (TOS / NSFW / drugs / weapons / blacklisted / global vault) are
+    deleted with the TOS notice. Also covers copyrighted/illegal text found by OCR/extraction."""
     msg=update.effective_message
     if not msg or update.effective_chat.type=="private": return
     if await check_bypass(update,context): return
     s=await db.get_settings(update.effective_chat.id)
     if not s["ocr_protection"]: return
-    if await db.is_locked(update.effective_chat.id,"photo") or await db.is_locked(update.effective_chat.id,"document"):
+    if (msg.photo or (msg.document and msg.document.mime_type and msg.document.mime_type.startswith("image/"))) and (await db.is_locked(update.effective_chat.id,"photo") or await db.is_locked(update.effective_chat.id,"document")):
         try: await msg.delete()
         except Exception: pass
         await send_temp_notice(context,update.effective_chat.id,"🖼️ Media locked"); return
-    data=None
+
+    # 1) Caption + file name scan (every file type)
+    doc = msg.document or msg.video or msg.audio or msg.animation or msg.voice
+    file_name = getattr(doc, "file_name", None) or ""
+    meta_text = " ".join(t for t in [msg.caption or "", file_name] if t).strip()
+    if meta_text:
+        violated, reason, score, detail = await check_tos_violation(meta_text)
+        if violated:
+            await _delete_file_violation(update, context, reason, meta_text); return
+        m=await db.check_global(meta_text.lower())
+        if m: await do_illegal(update,context,f"file-meta:{m}"); return
+        for bad in OCR_BLACKLIST:
+            if bad.lower() in meta_text.lower(): await do_illegal(update,context,f"file-meta:{bad}"); return
+
+    # 2) Pick downloadable content: the image itself, a thumbnail, or the document file
+    image_file_id=None; document_file_id=None
     if msg.photo:
-        try: tg_file=await context.bot.get_file(msg.photo[-1].file_id)
-        except Exception: return
-        if tg_file.file_size and tg_file.file_size>20*1024*1024: return
-        try: bio=io.BytesIO(); await tg_file.download_to_memory(bio); data=bio.getvalue()
-        except Exception: return
+        image_file_id=msg.photo[-1].file_id
     elif msg.document and msg.document.mime_type and msg.document.mime_type.startswith("image/"):
-        try: tg_file=await context.bot.get_file(msg.document.file_id)
-        except Exception: return
-        if tg_file.file_size and tg_file.file_size>20*1024*1024: return
-        try: bio=io.BytesIO(); await tg_file.download_to_memory(bio); data=bio.getvalue()
-        except Exception: return
-    else: return
+        image_file_id=msg.document.file_id
+    elif msg.document:
+        document_file_id=msg.document.file_id
+    elif msg.sticker and not (msg.sticker.is_animated or msg.sticker.is_video):
+        image_file_id=msg.sticker.file_id
+    if image_file_id is None and document_file_id is None:
+        thumb=None
+        for obj in (msg.video, msg.animation, msg.document, msg.sticker, msg.video_note, msg.audio):
+            if obj is not None:
+                thumb=getattr(obj, "thumbnail", None) or getattr(obj, "thumb", None)
+                if thumb: break
+        if thumb: image_file_id=thumb.file_id
+
+    # 3a) Document files: extract text (PDF/text) and scan it like message text
+    if document_file_id:
+        data=await _download_file(context, document_file_id)
+        if not data: return
+        extracted=_extract_document_text(data, getattr(msg.document,"mime_type",""), file_name)
+        if not extracted.strip(): return
+        violated, reason, score, detail = await check_tos_violation(extracted)
+        if violated:
+            await _delete_file_violation(update, context, reason, extracted); return
+        m=await db.check_global(extracted.lower())
+        if m: await do_illegal(update,context,f"file:{m}"); return
+        for bad in OCR_BLACKLIST:
+            if bad.lower() in extracted.lower(): await do_illegal(update,context,f"file:{bad}"); return
+        return
+
+    if not image_file_id: return
+    data=await _download_file(context, image_file_id)
     if not data: return
+
+    # 3b) Images: AI visual detection (NSFW / drugs / weapons / violence) when a model is available
+    pipe=await _load_image_classifier()
+    if pipe is not None:
+        reason, score, label = await asyncio.to_thread(_score_image_sync, data, pipe)
+        if reason:
+            await _delete_file_violation(update, context, reason, f"ai-image:{label}={score:.2f}"); return
+
+    # 3c) Images: OCR text scan (illegal / copyrighted / TOS text inside the image)
     extracted=await ocr_inspect(data)
     if not extracted.strip(): return
     low=extracted.lower()
     violated, reason, score, detail = await check_tos_violation(extracted)
     if violated:
-        try: await msg.delete()
-        except Exception: pass
-        await send_tos_notice(context, update.effective_chat.id, reason)
-        await log_to_support(context,f"TOS OCR DELETE — {reason} score={score:.2f}",update.effective_chat.id,update.effective_user.id,detail=extracted[:200])
-        return
+        await _delete_file_violation(update, context, reason, extracted); return
     m=await db.check_global(low)
     if m: await do_illegal(update,context,f"ocr:{m}"); return
     for bad in OCR_BLACKLIST:
@@ -2219,16 +2360,45 @@ async def handle_wordle_guess(update,context):
         await log_to_support(context,f"WORDLE {'WIN' if won else 'LOSS'} {word} by {uid}",cid,uid)
 
 # ── Group Arena (chatfight) — message activity ranking ──
-async def cmd_arena(update,context):
-    cid=await effective_chat_id(update,context)
-    if not cid: return
-    rows=await db.get_arena_top(cid,15)
-    if not rows: await update.effective_message.reply_text("🏟️ Group Arena is empty — start chatting!"); return
-    lines=[f"🏟️ <b>Group Arena — {esc(update.effective_chat.title or str(cid))}</b>\n<i>Most active chatters:</i>"]
+ARENA_PERIODS={"today":"📅 Today","week":"🗓️ This Week","month":"📆 This Month","all":"🏆 Overall"}
+def _arena_keyboard(active):
+    order=["today","week","month","all"]
+    btns=[InlineKeyboardButton(("✅ " if p==active else "")+ARENA_PERIODS[p], callback_data=f"arena_{p}") for p in order]
+    return InlineKeyboardMarkup([btns[:2], btns[2:]])
+async def _arena_text(cid, title, period):
+    rows=await db.get_arena_top_period(cid, period, 15)
+    lines=[f"🏟️ <b>Group Arena — {esc(title or str(cid))}</b>", f"<i>Most active chatters — {ARENA_PERIODS[period]}:</i>"]
+    if not rows:
+        lines.append("No messages in this period yet — start chatting!")
     for i,(uid,uname,fname,msg_count) in enumerate(rows,1):
         medal={1:"🥇",2:"🥈",3:"🥉"}.get(i,f"{i}.")
         lines.append(f"{medal} {esc(fname or uname or str(uid))} — {msg_count} msgs")
-    await update.effective_message.reply_html("\n".join(lines))
+    return "\n".join(lines)
+
+async def cmd_arena(update,context):
+    cid=await effective_chat_id(update,context)
+    if not cid: return
+    txt=await _arena_text(cid, update.effective_chat.title if update.effective_chat else None, "today")
+    await update.effective_message.reply_html(txt, reply_markup=_arena_keyboard("today"))
+
+async def cb_arena(update,context):
+    q=update.callback_query
+    if not q or not q.data or not q.data.startswith("arena_"): return
+    period=q.data.replace("arena_","",1)
+    if period not in ARENA_PERIODS:
+        try: await q.answer()
+        except Exception: pass
+        return
+    chat=update.effective_chat
+    if not chat:
+        try: await q.answer()
+        except Exception: pass
+        return
+    txt=await _arena_text(chat.id, chat.title, period)
+    try: await q.answer()
+    except Exception: pass
+    try: await q.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=_arena_keyboard(period))
+    except Exception: pass
 
 async def cmd_myarena(update,context):
     cid=await effective_chat_id(update,context)
@@ -2390,24 +2560,81 @@ async def cmd_import(update,context):
     except Exception as e:
         log.exception("import fail"); await update.effective_message.reply_text(f"Import failed: {e}")
 
-# ── /start & /help (only commands with footer) ──
+# ── /start & /help ──
+START_TEXT="👋 <b>Hey friends! This is Miss Sona</b> — an all-in-one Telegram protection and group management bot, including TOS AI.\n\nBuilt with ❤️ by <b>The Secret Squad</b>"
+def _start_keyboard():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("📖 Help", callback_data="start_help")]])
+HELP_TEXT="""📖 <b>Miss Sona — All Commands</b>
+
+🛡️ <b>Moderation</b>
+/ban /tban /sban /dban — ban (temp/silent/delete-msg) · /unban
+/mute /tmute /smute /dmute — mute · /unmute · /kick
+/promote /demote · /adminlist · /admincache · /anonadmin on|off · /id
+
+⚠️ <b>Warnings</b>
+/warn · /warns · /rmwarn · /resetwarn · /resetallwarns
+/warnings · /warnlimit · /warnmode
+
+✅ <b>Trust &amp; Approval</b>
+/approve /unapprove · /trust /untrust
+
+🌐 <b>Banned Words &amp; Federation</b>
+/addbword /rmbword /listbwords
+/fban /unfban /listfbans
+
+📜 <b>Rules &amp; Notes</b>
+/rules /setrules /privaterules /resetrules
+/setnote /getnote (#name also works) /delnote
+
+🔒 <b>Locks &amp; Security</b>
+/locks · /lock /unlock /locktypes · /lockwarns
+/allowlist /rmallowlist /rmallowlistall · /whitelist
+/blocklist /rmblocklist
+/setflood /setfloodmode · /tos on|off
+/cleanwelcome /cleanservice
+
+🎛️ <b>Filters &amp; Shadow Replies</b>
+/filter /filters /stop /stopall
+/shadowreply /delshadowreply /shadowreplies
+
+👋 <b>Greetings</b>
+/setwelcome /resetwelcome /welcome on|off
+/setgoodbye /resetgoodbye /goodbye on|off
+
+🎮 <b>Games &amp; Arena</b>
+/wordle [4|5|6] · /endwordle · /attempts
+/top · /mywordle
+/arena (📅 Today · buttons: This Week / This Month / Overall) · /myarena
+
+📣 <b>Mass Mentions</b>
+/all · /admins
+
+🔌 <b>Connections &amp; Settings</b>
+/connect /disconnect /connections
+/disable /enable · /export /import
+
+📊 <b>Support &amp; Logs</b>
+/support /setlog · /logs · /banlogs · /menu"""
+
 async def cmd_start(update,context):
-    user=update.effective_user
-    txt=f"""👋 <b>Hey {esc(user.first_name if user else 'there')}! I'm Miss Sona — your group's guardian.</b>
-
-🛡️ <b>Moderation</b> — /ban /kick /mute /warn /purge
-🔒 <b>Locks & Security</b> — /locks panel, antilink, anti-spam, OCR illegal-image purge, TOS-AI shield
-👋 <b>Greetings</b> — /setwelcome /setgoodbye with custom media
-📢 <b>Notes & Rules</b> — /setrules /setnote /getnote
-🎮 <b>Games</b> — /wordle (4/5/6-letter) with emoji board, /arena message leaderboard
-🌐 <b>Federation bans</b> — /fban broadcasts a ban across all Miss Sona groups
-📊 <b>Logs</b> — /logs /banlogs (Group Owner: own group · Bot Owner: all)
-
-Type /help for the full command list."""
-    await update.effective_message.reply_html(branded_start(txt))
+    await update.effective_message.reply_html(START_TEXT, reply_markup=_start_keyboard())
 
 async def cmd_help(update,context):
-    await cmd_start(update,context)
+    await update.effective_message.reply_html(HELP_TEXT, reply_markup=_start_keyboard())
+
+async def cb_start_help(update,context):
+    q=update.callback_query
+    if not q or not q.data: return
+    try: await q.answer()
+    except Exception: pass
+    if q.data=="start_help":
+        try: await q.edit_message_text(HELP_TEXT, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="start_back")]]))
+        except Exception:
+            try: await q.message.reply_html(HELP_TEXT)
+            except Exception: pass
+    elif q.data=="start_back":
+        try: await q.edit_message_text(START_TEXT, parse_mode=ParseMode.HTML, reply_markup=_start_keyboard())
+        except Exception: pass
 
 # ── Inline menus ──
 async def cmd_menu(update,context):
@@ -2497,6 +2724,8 @@ def build_app():
     app.add_handler(CallbackQueryHandler(cb_captcha, pattern=r"^captcha_\d+$"), group=G_CMD)
     app.add_handler(CallbackQueryHandler(cb_toggle_locks, pattern=r"^(toggle_|close_locks)"), group=G_CMD)
     app.add_handler(CallbackQueryHandler(cb_menu, pattern=r"^menu_"), group=G_CMD)
+    app.add_handler(CallbackQueryHandler(cb_arena, pattern=r"^arena_(today|week|month|all)$"), group=G_CMD)
+    app.add_handler(CallbackQueryHandler(cb_start_help, pattern=r"^start_(help|back)$"), group=G_CMD)
     # ── commands ──
     add_cmd(["start"], cmd_start)
     add_cmd(["help"], cmd_help)
@@ -2604,7 +2833,7 @@ def build_app():
     add_cmd(["id"], cmd_id)
     # text handlers by group
     app.add_handler(MessageHandler(filters.TEXT&~filters.COMMAND, handle_security), group=G_SEC)
-    app.add_handler(MessageHandler(filters.PHOTO|(filters.Document.IMAGE), handle_photo), group=G_SEC)
+    app.add_handler(MessageHandler(filters.PHOTO|filters.Document.ALL|filters.VIDEO|filters.ANIMATION|filters.Sticker.ALL|filters.VIDEO_NOTE|filters.AUDIO|filters.VOICE, handle_photo), group=G_SEC)
     app.add_handler(MessageHandler((filters.TEXT|filters.CAPTION)&~filters.COMMAND, handle_shadow_replies), group=G_SHADOW)
     app.add_handler(MessageHandler((filters.TEXT|filters.CAPTION)&~filters.COMMAND, handle_filters), group=G_FILTER)
     app.add_handler(MessageHandler(filters.TEXT&~filters.COMMAND, hashtag_note_handler), group=G_NOTES)
