@@ -8,6 +8,7 @@ FIXED: Validated Wordle (bkilsd rejected) + Clean Branding (only /start & /help)
 Setup:
   pip install "python-telegram-bot[job-queue]>=20.8" Pillow pytesseract
   sudo apt install tesseract-ocr
+  Optional TOS AI (open-source, downloaded on first use): pip install transformers torch detoxify easyocr
   export BOT_TOKEN="token" OWNER_ID="12345" SUPPORT_CHAT_ID="-1001234567890"
   python miss_sona.py
 """
@@ -62,6 +63,21 @@ ILLEGAL_NOTICE_TTL=15
 # Uses open-source transformers (optional). Falls back to keyword heuristics if no model.
 # Vulnerable categories per Telegram TOS: https://telegram.org/tos
 TOS_AI_MODEL=os.getenv("TOS_AI_MODEL","KoalaAI/Text-Moderation")  # alternatives: unitary/toxic-bert, martin-ha/toxic-bert
+# Open-source TOS model chain — tried in order, first one that loads is used:
+#   text : Detoxify("original") -> KoalaAI/Text-Moderation -> unitary/toxic-bert -> martin-ha/toxic-bert
+#   image: Falconsai/nsfw_image_detection -> AdamCodd/vit-base-nsfw-detector (NSFW + mapped drug/weapon/violence labels)
+# Override with TOS_TEXT_MODELS / TOS_IMAGE_MODELS (comma-separated Hugging Face model ids).
+def _model_list(env_names, defaults):
+    for env in env_names:
+        raw=os.getenv(env,"")
+        if raw.strip():
+            return list(dict.fromkeys(m.strip() for m in raw.split(",") if m.strip()))
+    return list(dict.fromkeys(defaults))
+TOS_TEXT_MODELS=_model_list(["TOS_TEXT_MODELS"], [TOS_AI_MODEL, "unitary/toxic-bert", "martin-ha/toxic-bert"])
+TOS_IMAGE_MODELS=_model_list(["TOS_IMAGE_MODELS","IMAGE_MODERATION_MODELS"], [os.getenv("IMAGE_MODERATION_MODEL","Falconsai/nsfw_image_detection"), "AdamCodd/vit-base-nsfw-detector"])
+TOS_IMAGE_THRESHOLD=float(os.getenv("IMAGE_AI_THRESHOLD", os.getenv("TOS_IMAGE_THRESHOLD","0.75")))
+# OCR engines for TOS image/document scanning — tried in order ("auto" = Tesseract, then EasyOCR if installed)
+TOS_OCR_ENGINES=[e.strip().lower() for e in os.getenv("TOS_OCR_ENGINES","tesseract,easyocr").split(",") if e.strip()] or ["tesseract"]
 TOS_AI_THRESHOLD=float(os.getenv("TOS_AI_THRESHOLD","0.75"))
 TOS_PROTECTION_DEFAULT=1
 TOS_NOTICE="⚠️ Message was deleted as it violates Telegram TOS — {reason}. Please follow Telegram Terms of Service."
@@ -132,21 +148,24 @@ async def _load_tos_classifier():
             return _tos_classifier
         except Exception as e:
             log.debug("TOS Detoxify not available: %s", e)
-        # Try transformers pipeline
+        # Try each configured open-source transformers model in order
         try:
             from transformers import pipeline
-            model=TOS_AI_MODEL
-            def _make_pipe():
-                # KoalaAI/Text-Moderation => text-classification with 7 labels
-                # unitary/toxic-bert => toxic label
-                return pipeline("text-classification", model=model, top_k=None, truncation=True, max_length=512)
-            pipe=await asyncio.to_thread(_make_pipe)
-            _tos_classifier=("transformers", pipe, model)
-            log.info("TOS AI: Loaded transformers %s", model)
-            return _tos_classifier
+            for model in TOS_TEXT_MODELS:
+                try:
+                    def _make_pipe(m=model):
+                        # KoalaAI/Text-Moderation => text-classification labels; unitary/toxic-bert => TOXIC
+                        return pipeline("text-classification", model=m, top_k=None, truncation=True, max_length=512)
+                    pipe=await asyncio.to_thread(_make_pipe)
+                    _tos_classifier=("transformers", pipe, model)
+                    log.info("TOS AI: Loaded transformers %s", model)
+                    return _tos_classifier
+                except Exception as e:
+                    log.info("TOS AI: text model %s unavailable, trying next: %s", model, e)
         except Exception as e:
-            log.info("TOS AI: No open-source model available (install transformers + torch + detoxify for AI), using keyword fallback only: %s", e)
-            return None
+            log.info("TOS AI: transformers unavailable: %s", e)
+        log.info("TOS AI: No open-source text model available (install transformers + torch + detoxify for AI), using keyword fallback only")
+        return None
 
 def _score_tos_sync(text: str, classifier_tuple):
     kind=classifier_tuple[0]
@@ -215,6 +234,14 @@ async def check_tos_violation(text: str):
             log.debug("TOS AI check error: %s", e)
     return False, None, 0.0, None
 
+async def verify_tos_text(text: str):
+    """Unified TOS text verification — one entry point for messages, captions,
+    file names, OCR output and extracted document text.
+    Pipeline: (1) high-precision keyword/TOS patterns, (2) open-source AI text
+    models (Detoxify / KoalaAI Text-Moderation / toxic-bert chain) if installed.
+    Returns (is_violation, reason, score, detail) — same contract as check_tos_violation."""
+    return await check_tos_violation(text)
+
 async def send_tos_notice(ctx, chat_id, reason: str):
     """Send the exact requested notice after deletion."""
     try:
@@ -256,7 +283,7 @@ async def handle_tos_violation(update, context):
     # Ignore commands
     if txt.strip().startswith("/"):
         return
-    violated, reason, score, detail = await check_tos_violation(txt)
+    violated, reason, score, detail = await verify_tos_text(txt)
     if violated:
         try:
             await msg.delete()
@@ -393,23 +420,36 @@ class Database:
         # Chatfight: message activity ranking
         cur.execute("""CREATE TABLE IF NOT EXISTS chatfight_scores(chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT, fullname TEXT, msg_count INTEGER DEFAULT 0, last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(chat_id, user_id))""")
         cur.execute("""CREATE TABLE IF NOT EXISTS arena_activity(chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT, fullname TEXT, day TEXT NOT NULL, msg_count INTEGER DEFAULT 0, PRIMARY KEY(chat_id, user_id, day))""")
-        for col, typ in [("guesses_json","TEXT DEFAULT '[]'"),("board_msg_id","INTEGER")]:
-            try: cur.execute(f"ALTER TABLE games ADD COLUMN {col} {typ}")
-            except: pass
-        try: cur.execute("ALTER TABLE chat_settings ADD COLUMN tos_protection INTEGER DEFAULT 1")
-        except: pass
-        try: cur.execute("ALTER TABLE connections ADD COLUMN chat_title TEXT")
-        except: pass
-        try: cur.execute("ALTER TABLE chat_settings ADD COLUMN game_max_attempts INTEGER DEFAULT 25")
-        except: pass
-        try: cur.execute("ALTER TABLE chat_settings ADD COLUMN anonadmin INTEGER DEFAULT 0")
-        except: pass
-        try: cur.execute("ALTER TABLE chat_settings ADD COLUMN welcome_clean_msg_id INTEGER")
-        except: pass
         cur.execute("""CREATE TABLE IF NOT EXISTS shadow_replies(chat_id INTEGER NOT NULL, trigger TEXT NOT NULL, reply_text TEXT DEFAULT '', media_type TEXT, file_id TEXT, created_by INTEGER, PRIMARY KEY(chat_id, trigger))""")
-        for col in ["welcome_media_type TEXT","welcome_file_id TEXT","goodbye_media_type TEXT","goodbye_file_id TEXT","welcome_buttons_json TEXT"]:
-            try: cur.execute(f"ALTER TABLE greetings ADD COLUMN {col}")
-            except: pass
+        # ── Column migrations for databases created by older versions ──
+        # CREATE TABLE IF NOT EXISTS never adds new columns to an existing table,
+        # so any column a newer build expects must be added here, or queries fail
+        # with "sqlite3.OperationalError: no such column: ...". Safe to re-run.
+        def _ensure_columns(table, columns):
+            try: existing={r[1] for r in cur.execute(f"PRAGMA table_info({table})")}
+            except Exception: return
+            if not existing: return
+            for name, decl in columns:
+                if name not in existing:
+                    try: cur.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+                    except Exception: pass
+        _ensure_columns("chat_settings", [("tos_protection","INTEGER DEFAULT 1"),("antilink","INTEGER DEFAULT 1"),("antispam","INTEGER DEFAULT 1"),("ocr_protection","INTEGER DEFAULT 1"),("captcha_enabled","INTEGER DEFAULT 1"),("lockwarns","INTEGER DEFAULT 0"),("cleanwelcome","INTEGER DEFAULT 0"),("cleanservice","INTEGER DEFAULT 0"),("welcome_on","INTEGER DEFAULT 1"),("goodbye_on","INTEGER DEFAULT 0"),("antiflood_on","INTEGER DEFAULT 1"),("flood_limit","INTEGER DEFAULT 5"),("flood_mode","TEXT DEFAULT 'tmute 1h'"),("warn_limit","INTEGER DEFAULT 3"),("warn_mode","TEXT DEFAULT 'ban'"),("welcome_clean_msg_id","INTEGER"),("game_max_attempts","INTEGER DEFAULT 25"),("anonadmin","INTEGER DEFAULT 0")])
+        _ensure_columns("games", [("word","TEXT"),("length","INTEGER"),("starter_id","INTEGER"),("attempts","INTEGER DEFAULT 0"),("is_active","INTEGER DEFAULT 1"),("guesses_json","TEXT DEFAULT '[]'"),("board_msg_id","INTEGER"),("started_at","TIMESTAMP DEFAULT CURRENT_TIMESTAMP")])
+        _ensure_columns("greetings", [("welcome_text","TEXT DEFAULT 'Hello {fullname}! Welcome to {chatname}!'"),("goodbye_text","TEXT DEFAULT 'Goodbye {fullname}!'"),("welcome_on","INTEGER DEFAULT 1"),("goodbye_on","INTEGER DEFAULT 0"),("welcome_media_type","TEXT"),("welcome_file_id","TEXT"),("goodbye_media_type","TEXT"),("goodbye_file_id","TEXT"),("welcome_buttons_json","TEXT")])
+        _ensure_columns("connections", [("chat_title","TEXT")])
+        _ensure_columns("warnings", [("count","INTEGER DEFAULT 0"),("last_reason","TEXT"),("updated_at","TIMESTAMP DEFAULT CURRENT_TIMESTAMP")])
+        _ensure_columns("rules", [("content","TEXT"),("privaterules","INTEGER DEFAULT 0"),("updated_at","TIMESTAMP DEFAULT CURRENT_TIMESTAMP")])
+        _ensure_columns("notes", [("content","TEXT"),("created_by","INTEGER")])
+        _ensure_columns("active_users", [("username","TEXT"),("fullname","TEXT"),("last_seen","TIMESTAMP DEFAULT CURRENT_TIMESTAMP")])
+        _ensure_columns("chatfight_scores", [("username","TEXT"),("fullname","TEXT"),("msg_count","INTEGER DEFAULT 0"),("last_seen","TIMESTAMP DEFAULT CURRENT_TIMESTAMP")])
+        _ensure_columns("arena_activity", [("username","TEXT"),("fullname","TEXT"),("msg_count","INTEGER DEFAULT 0")])
+        _ensure_columns("leaderboard", [("username","TEXT"),("wins","INTEGER DEFAULT 0"),("games_played","INTEGER DEFAULT 0")])
+        _ensure_columns("group_leaderboard", [("username","TEXT"),("wins","INTEGER DEFAULT 0"),("games_played","INTEGER DEFAULT 0")])
+        _ensure_columns("filters", [("reply_text","TEXT"),("media_type","TEXT"),("file_id","TEXT"),("buttons_json","TEXT")])
+        _ensure_columns("support_logs", [("chat_id","INTEGER"),("actor_id","INTEGER"),("action","TEXT"),("target_id","INTEGER"),("detail","TEXT"),("timestamp","TIMESTAMP DEFAULT CURRENT_TIMESTAMP")])
+        _ensure_columns("global_bans", [("reason","TEXT"),("banned_by","INTEGER"),("banned_at","TIMESTAMP DEFAULT CURRENT_TIMESTAMP")])
+        _ensure_columns("warns_settings", [("limit_num","INTEGER DEFAULT 3"),("mode","TEXT DEFAULT 'ban'")])
+        _ensure_columns("global_banned_words", [("added_by","INTEGER"),("added_at","TIMESTAMP DEFAULT CURRENT_TIMESTAMP")])
         con.commit(); con.close()
     async def init(self):
         async with self._init_lock: await asyncio.to_thread(self._init_sync)
@@ -1414,7 +1454,7 @@ async def cmd_tosprotection(update,context):
     if not context.args:
         s=await db.get_settings(cid)
         on=bool(s.get("tos_protection",1))
-        await update.effective_message.reply_html(f"🛡️ <b>TOS Protection:</b> <code>{'ON ✅' if on else 'OFF ❌'}</code>\nUse <code>/tos on</code> or <code>/tos off</code> — open-source AI + keyword filter deletes messages violating Telegram TOS.")
+        await update.effective_message.reply_html(f"🛡️ <b>TOS Protection:</b> <code>{'ON ✅' if on else 'OFF ❌'}</code>\nUse <code>/tos on</code> or <code>/tos off</code>\n\n<b>One unified TOS verification for text, images &amp; files:</b>\n• Keywords/TOS patterns (always on)\n• Text AI: Detoxify → {' → '.join(TOS_TEXT_MODELS)}\n• Image AI (NSFW/drugs/weapons/violence): {' → '.join(TOS_IMAGE_MODELS)}\n• OCR: {' → '.join(TOS_OCR_ENGINES)}\nAI/OCR layers activate when their open-source packages are installed; otherwise the keyword layer still protects the group.")
         return
     val=1 if context.args[0].lower() in ("on","yes","true","1","enable","enabled") else 0
     await db.set_setting(cid,"tos_protection", val)
@@ -1605,20 +1645,47 @@ async def do_illegal(update,context,reason=""):
     await send_temp_notice(context,chat.id,ILLEGAL_NOTICE)
     await log_to_support(context,f"ILLEGAL delete {reason} msg:{(msg.text or msg.caption or '')[:80]}",chat.id,update.effective_user.id if update.effective_user else None,None,reason)
 
+_easyocr_reader=None
+def _ocr_prepare(data:bytes):
+    img=Image.open(io.BytesIO(data))
+    if img.mode!="RGB": img=img.convert("RGB")
+    max_dim=2000
+    if max(img.size)>max_dim:
+        ratio=max_dim/max(img.size); ns=(int(img.size[0]*ratio),int(img.size[1]*ratio))
+        try: img=img.resize(ns, Image.Resampling.LANCZOS)
+        except Exception: img=img.resize(ns, Image.LANCZOS)
+    return img
+
+def _ocr_tesseract_sync(data:bytes):
+    try:
+        return pytesseract.image_to_string(_ocr_prepare(data)) or ""
+    except Exception as e: log.debug("Tesseract OCR err %s",e); return ""
+
+def _ocr_easyocr_sync(data:bytes):
+    global _easyocr_reader
+    try:
+        import easyocr
+        if _easyocr_reader is None:
+            _easyocr_reader=easyocr.Reader(["en"], gpu=False, verbose=False)
+        import numpy as np
+        img=_ocr_prepare(data)
+        lines=_easyocr_reader.readtext(np.array(img), detail=0, paragraph=True)
+        return "\n".join(str(x) for x in (lines or []))
+    except Exception as e: log.debug("EasyOCR err %s",e); return ""
+
 async def ocr_inspect(data:bytes):
-    if not PIL_AVAILABLE or not TESS_AVAILABLE: return ""
-    def _ocr():
-        try:
-            img=Image.open(io.BytesIO(data))
-            if img.mode!="RGB": img=img.convert("RGB")
-            max_dim=2000
-            if max(img.size)>max_dim:
-                ratio=max_dim/max(img.size); ns=(int(img.size[0]*ratio),int(img.size[1]*ratio))
-                try: img=img.resize(ns, Image.Resampling.LANCZOS)
-                except Exception: img=img.resize(ns, Image.LANCZOS)
-            return pytesseract.image_to_string(img) or ""
-        except Exception as e: log.debug("OCR err %s",e); return ""
-    return await asyncio.to_thread(_ocr)
+    """TOS OCR — extracts text from image bytes with the configured open-source
+    engines (TOS_OCR_ENGINES, default: Tesseract, then EasyOCR). First engine
+    that returns text wins; returns "" if no engine is available/finds text."""
+    if not PIL_AVAILABLE: return ""
+    for engine in TOS_OCR_ENGINES:
+        text=""
+        if engine=="tesseract" and TESS_AVAILABLE:
+            text=await asyncio.to_thread(_ocr_tesseract_sync, data)
+        elif engine=="easyocr":
+            text=await asyncio.to_thread(_ocr_easyocr_sync, data)
+        if text and text.strip(): return text
+    return ""
 
 async def handle_security(update,context):
     msg=update.effective_message
@@ -1687,8 +1754,8 @@ async def handle_security(update,context):
             flood_tracker[key]=[]
 
 # ── File protection: OCR + AI image scan (NSFW / drugs / weapons / violence) + document text scan ──
-IMAGE_AI_MODEL=os.getenv("IMAGE_MODERATION_MODEL","Falconsai/nsfw_image_detection")
-IMAGE_AI_THRESHOLD=float(os.getenv("IMAGE_AI_THRESHOLD","0.75"))
+IMAGE_AI_MODEL=TOS_IMAGE_MODELS[0] if TOS_IMAGE_MODELS else "Falconsai/nsfw_image_detection"
+IMAGE_AI_THRESHOLD=TOS_IMAGE_THRESHOLD
 _image_classifier=None
 _image_classifier_lock=asyncio.Lock()
 _image_warmed=False
@@ -1702,14 +1769,19 @@ async def _load_image_classifier():
         _image_warmed=True
         try:
             from transformers import pipeline
-            def _make():
-                return pipeline("image-classification", model=IMAGE_AI_MODEL, top_k=5)
-            _image_classifier=await asyncio.to_thread(_make)
-            log.info("File AI: Loaded image model %s", IMAGE_AI_MODEL)
-            return _image_classifier
+            for model in TOS_IMAGE_MODELS:
+                try:
+                    def _make(m=model):
+                        return pipeline("image-classification", model=m, top_k=5)
+                    _image_classifier=await asyncio.to_thread(_make)
+                    log.info("File AI: Loaded image model %s", model)
+                    return _image_classifier
+                except Exception as e:
+                    log.info("File AI: image model %s unavailable, trying next: %s", model, e)
         except Exception as e:
-            log.info("File AI: No image model available (install transformers + torch to enable AI image detection), using OCR + TOS/keyword scan only: %s", e)
-            return None
+            log.info("File AI: transformers unavailable: %s", e)
+        log.info("File AI: No image model available (install transformers + torch to enable AI NSFW/image detection), using OCR + TOS/keyword scan only")
+        return None
 
 def _score_image_sync(data: bytes, pipe):
     """Returns (reason, score, label) for NSFW / drugs / weapons / violence image labels, else (None, 0.0, None)."""
@@ -1766,6 +1838,32 @@ def _extract_document_text(data: bytes, mime: str, filename: str) -> str:
     except Exception: pass
     return ""
 
+async def verify_tos_image(data: bytes):
+    """Unified TOS image verification — one pipeline for photos, stickers and thumbnails:
+    (1) open-source AI image models (NSFW / drugs / weapons / violence labels),
+    (2) OCR (Tesseract/EasyOCR) -> unified TOS text verification of the extracted text.
+    Returns (is_violation, reason, score, detail, ocr_text)."""
+    pipe=await _load_image_classifier()
+    if pipe is not None:
+        reason, score, label = await asyncio.to_thread(_score_image_sync, data, pipe)
+        if reason:
+            return True, reason, float(score), f"ai-image:{label}={score:.2f}", ""
+    extracted=await ocr_inspect(data)
+    if extracted and extracted.strip():
+        violated, reason, score, detail = await verify_tos_text(extracted)
+        if violated:
+            return True, reason, float(score), detail, extracted
+    return False, None, 0.0, None, extracted or ""
+
+async def verify_tos_document(data: bytes, mime: str, filename: str):
+    """Unified TOS document verification: extract text (PDF/text), then the same
+    unified TOS text verification used for messages. Returns (..., extracted_text)."""
+    extracted=_extract_document_text(data, mime, filename)
+    if not extracted or not extracted.strip():
+        return False, None, 0.0, None, extracted or ""
+    violated, reason, score, detail = await verify_tos_text(extracted)
+    return violated, reason, float(score or 0.0), detail, extracted
+
 async def _delete_file_violation(update, context, reason, detail=""):
     msg=update.effective_message; chat=update.effective_chat
     try: await msg.delete()
@@ -1795,7 +1893,7 @@ async def handle_photo(update,context):
     file_name = getattr(doc, "file_name", None) or ""
     meta_text = " ".join(t for t in [msg.caption or "", file_name] if t).strip()
     if meta_text:
-        violated, reason, score, detail = await check_tos_violation(meta_text)
+        violated, reason, score, detail = await verify_tos_text(meta_text)
         if violated:
             await _delete_file_violation(update, context, reason, meta_text); return
         m=await db.check_global(meta_text.lower())
@@ -1825,9 +1923,8 @@ async def handle_photo(update,context):
     if document_file_id:
         data=await _download_file(context, document_file_id)
         if not data: return
-        extracted=_extract_document_text(data, getattr(msg.document,"mime_type",""), file_name)
+        violated, reason, score, detail, extracted = await verify_tos_document(data, getattr(msg.document,"mime_type",""), file_name)
         if not extracted.strip(): return
-        violated, reason, score, detail = await check_tos_violation(extracted)
         if violated:
             await _delete_file_violation(update, context, reason, extracted); return
         m=await db.check_global(extracted.lower())
@@ -1840,20 +1937,13 @@ async def handle_photo(update,context):
     data=await _download_file(context, image_file_id)
     if not data: return
 
-    # 3b) Images: AI visual detection (NSFW / drugs / weapons / violence) when a model is available
-    pipe=await _load_image_classifier()
-    if pipe is not None:
-        reason, score, label = await asyncio.to_thread(_score_image_sync, data, pipe)
-        if reason:
-            await _delete_file_violation(update, context, reason, f"ai-image:{label}={score:.2f}"); return
-
-    # 3c) Images: OCR text scan (illegal / copyrighted / TOS text inside the image)
-    extracted=await ocr_inspect(data)
+    # 3b) Images: unified TOS image verification — AI visual detection
+    # (NSFW / drugs / weapons / violence), then OCR -> TOS text verification
+    violated, reason, score, detail, extracted = await verify_tos_image(data)
+    if violated:
+        await _delete_file_violation(update, context, reason, extracted or detail or ""); return
     if not extracted.strip(): return
     low=extracted.lower()
-    violated, reason, score, detail = await check_tos_violation(extracted)
-    if violated:
-        await _delete_file_violation(update, context, reason, extracted); return
     m=await db.check_global(low)
     if m: await do_illegal(update,context,f"ocr:{m}"); return
     for bad in OCR_BLACKLIST:
